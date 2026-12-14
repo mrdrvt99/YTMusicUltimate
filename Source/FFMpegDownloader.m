@@ -1,5 +1,11 @@
 #import "FFMpegDownloader.h"
 
+static NSString *YTMUFFmpegQuotedArgument(NSString *value) {
+    NSString *safe = [value stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
+    return [NSString stringWithFormat:@"'%@'", safe ?: @""];
+}
+
+
 @implementation FFMpegDownloader {
 
     Statistics *statistics;
@@ -14,62 +20,73 @@
 }
 
 - (void)downloadAudio:(NSString *)audioURL {
+    if (audioURL.length == 0) return;
     statistics = nil;
     [MobileFFmpegConfig resetStatistics];
     dispatch_async(dispatch_get_main_queue(), ^{
         [self setActive];
+        self.hud = [MBProgressHUD showHUDAddedTo:[UIApplication sharedApplication].keyWindow animated:YES];
+        self.hud.mode = MBProgressHUDModeAnnularDeterminate;
+        self.hud.label.text = LOC(@"DOWNLOADING");
     });
-
-    self.hud = [MBProgressHUD showHUDAddedTo:[UIApplication sharedApplication].keyWindow animated:YES];
-    self.hud.mode = MBProgressHUDModeAnnularDeterminate;
-    self.hud.label.text = LOC(@"DOWNLOADING");
-
     NSURL *documentsURL = [[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] lastObject];
-    NSURL *destinationURL = [documentsURL URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.m4a", self.tempName]];
-    NSURL *outputURL = [documentsURL URLByAppendingPathComponent:[NSString stringWithFormat:@"YTMusicUltimate/%@.m4a", self.mediaName]];
-    NSURL *folderURL = [documentsURL URLByAppendingPathComponent:@"YTMusicUltimate"];
+    NSString *temporaryName = self.tempName.length > 0 ? self.tempName : [NSString stringWithFormat:@"%lld", (long long)[[NSDate date] timeIntervalSince1970]];
+    NSString *outputName = self.mediaName.length > 0 ? self.mediaName : temporaryName;
+    NSURL *destinationURL = [documentsURL URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.m4a", temporaryName]];
+    NSURL *folderURL = [documentsURL URLByAppendingPathComponent:@"YTMusicUltimate" isDirectory:YES];
+    NSURL *outputURL = [folderURL URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.m4a", outputName]];
     [[NSFileManager defaultManager] createDirectoryAtURL:folderURL withIntermediateDirectories:YES attributes:nil error:nil];
     [[NSFileManager defaultManager] removeItemAtURL:destinationURL error:nil];
-
     [MobileFFmpegConfig setLogDelegate:self];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        int returnCode = [MobileFFmpeg execute:[NSString stringWithFormat:@"-i %@ -c copy %@", audioURL, destinationURL]];
+        NSString *inputArgument = YTMUFFmpegQuotedArgument(audioURL);
+        NSString *outputArgument = YTMUFFmpegQuotedArgument(destinationURL.path);
+        int returnCode = [MobileFFmpeg execute:[NSString stringWithFormat:@"-y -i %@ -c copy %@", inputArgument, outputArgument]];
+        if (returnCode != RETURN_CODE_SUCCESS) {
+            [[NSFileManager defaultManager] removeItemAtURL:destinationURL error:nil];
+            returnCode = [MobileFFmpeg execute:[NSString stringWithFormat:@"-y -i %@ -vn -c:a aac -b:a 192k %@", inputArgument, outputArgument]];
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (returnCode == RETURN_CODE_SUCCESS) {
+            if (returnCode == RETURN_CODE_SUCCESS && [[NSFileManager defaultManager] fileExistsAtPath:destinationURL.path]) {
                 [self.hud hideAnimated:YES];
-                BOOL isMoved = [[NSFileManager defaultManager] moveItemAtURL:destinationURL toURL:outputURL error:nil];
-
-                if (isMoved) {
+                [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
+                NSError *fileError = nil;
+                BOOL saved = [[NSFileManager defaultManager] moveItemAtURL:destinationURL toURL:outputURL error:&fileError];
+                if (!saved) {
+                    fileError = nil;
+                    saved = [[NSFileManager defaultManager] copyItemAtURL:destinationURL toURL:outputURL error:&fileError];
+                    if (saved) [[NSFileManager defaultManager] removeItemAtURL:destinationURL error:nil];
+                }
+                if (saved) {
                     [[NSNotificationCenter defaultCenter] postNotificationName:@"ReloadDataNotification" object:nil];
                     self.hud = [MBProgressHUD showHUDAddedTo:[UIApplication sharedApplication].keyWindow animated:YES];
                     self.hud.mode = MBProgressHUDModeCustomView;
                     self.hud.label.text = LOC(@"DONE");
                     self.hud.label.numberOfLines = 0;
-
                     UIImageView *checkmarkImageView = [[UIImageView alloc] initWithImage:[self imageWithSystemIconNamed:@"checkmark"]];
                     checkmarkImageView.contentMode = UIViewContentModeScaleAspectFit;
                     self.hud.customView = checkmarkImageView;
-
                     [self.hud hideAnimated:YES afterDelay:3.0];
+                } else {
+                    self.hud.mode = MBProgressHUDModeCustomView;
+                    self.hud.label.text = LOC(@"OOPS");
+                    [self.hud hideAnimated:YES afterDelay:3.0];
+                    [UIPasteboard generalPasteboard].string = [NSString stringWithFormat:@"Unable to save downloaded audio: %@", fileError.localizedDescription ?: @"Unknown file error"];
                 }
             } else if (returnCode == RETURN_CODE_CANCEL) {
                 [self.hud hideAnimated:YES];
-
                 [[NSFileManager defaultManager] removeItemAtURL:destinationURL error:nil];
             } else {
-                if (self.hud && self.hud.mode == MBProgressHUDModeAnnularDeterminate) {
+                if (self.hud) {
                     self.hud.mode = MBProgressHUDModeCustomView;
                     self.hud.label.text = LOC(@"OOPS");
                     self.hud.label.numberOfLines = 0;
-
-                    UIImageView *checkmarkImageView = [[UIImageView alloc] initWithImage:[self imageWithSystemIconNamed:@"xmark"]];
-                    checkmarkImageView.contentMode = UIViewContentModeScaleAspectFit;
-                    self.hud.customView = checkmarkImageView;
-
+                    UIImageView *errorImageView = [[UIImageView alloc] initWithImage:[self imageWithSystemIconNamed:@"xmark"]];
+                    errorImageView.contentMode = UIViewContentModeScaleAspectFit;
+                    self.hud.customView = errorImageView;
                     [self.hud hideAnimated:YES afterDelay:3.0];
-                    [UIPasteboard generalPasteboard].string = [NSString stringWithFormat:@"Command execution failed with rc=%d and output=%@.\n", returnCode, [MobileFFmpegConfig getLastCommandOutput]];
                 }
-
+                [UIPasteboard generalPasteboard].string = [NSString stringWithFormat:@"Command execution failed with rc=%d and output=%@.", returnCode, [MobileFFmpegConfig getLastCommandOutput]];
                 [[NSFileManager defaultManager] removeItemAtURL:destinationURL error:nil];
             }
         });

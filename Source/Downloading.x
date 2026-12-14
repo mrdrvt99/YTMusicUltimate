@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import "FFMpegDownloader.h"
+#import <CommonCrypto/CommonDigest.h>
 #import "Headers/YTUIResources.h"
 #import "Headers/YTMActionSheetController.h"
 #import "Headers/YTMActionRowView.h"
@@ -154,6 +155,110 @@ static NSString *YTMUDownloadSanitizeFileComponent(NSString *string) {
 - (UIViewController *)_viewControllerForAncestor;
 @end
 
+
+static NSString *YTMUDownloadSAPISIDHash(NSString *sapisid, NSString *origin) {
+    if (sapisid.length == 0 || origin.length == 0) return nil;
+    NSString *timestamp = [NSString stringWithFormat:@"%lld", (long long)[[NSDate date] timeIntervalSince1970]];
+    NSString *input = [NSString stringWithFormat:@"%@ %@ %@", timestamp, sapisid, origin];
+    const char *bytes = [input UTF8String];
+    unsigned char digest[CC_SHA1_DIGEST_LENGTH];
+    CC_SHA1(bytes, (CC_LONG)strlen(bytes), digest);
+    NSMutableString *hash = [NSMutableString stringWithCapacity:CC_SHA1_DIGEST_LENGTH * 2];
+    for (NSUInteger i = 0; i < CC_SHA1_DIGEST_LENGTH; i++) [hash appendFormat:@"%02x", digest[i]];
+    return [NSString stringWithFormat:@"SAPISIDHASH %@_%@", timestamp, hash];
+}
+
+static NSDictionary *YTMUDownloadFreshPlayerResponse(NSString *videoID) {
+    if (videoID.length == 0) return nil;
+    NSString *origin = @"https://music.youtube.com";
+    NSString *sapisid = nil;
+    for (NSHTTPCookie *cookie in [NSHTTPCookieStorage sharedHTTPCookieStorage].cookies) {
+        if ([cookie.name isEqualToString:@"SAPISID"] && cookie.value.length > 0) {
+            sapisid = cookie.value;
+            break;
+        }
+    }
+    NSString *authorization = YTMUDownloadSAPISIDHash(sapisid, origin);
+    NSArray *clients = @[
+        @{@"clientName": @"ANDROID", @"clientVersion": @"19.05.36", @"androidSdkVersion": @30},
+        @{@"clientName": @"IOS", @"clientVersion": @"19.05.36", @"osVersion": @"16.5"},
+        @{@"clientName": @"WEB_REMIX", @"clientVersion": @"1.20231214.00.00"}
+    ];
+    for (NSDictionary *client in clients) {
+        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://www.youtube.com/youtubei/v1/player"]];
+        request.HTTPMethod = @"POST";
+        request.timeoutInterval = 8.0;
+        [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+        [request setValue:origin forHTTPHeaderField:@"Origin"];
+        [request setValue:origin forHTTPHeaderField:@"X-Origin"];
+        [request setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) AppleWebKit/605.1.15" forHTTPHeaderField:@"User-Agent"];
+        if (authorization.length > 0) [request setValue:authorization forHTTPHeaderField:@"Authorization"];
+        NSDictionary *body = @{@"context": @{@"client": client}, @"videoId": videoID};
+        request.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+        dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+        __block NSDictionary *responseJSON = nil;
+        [[[NSURLSession sharedSession] dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            if (!error && data.length > 0) {
+                id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                if ([parsed isKindOfClass:[NSDictionary class]] && [parsed[@"streamingData"] isKindOfClass:[NSDictionary class]]) responseJSON = parsed;
+            }
+            dispatch_semaphore_signal(semaphore);
+        }] resume];
+        long waitResult = dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)));
+        if (waitResult == 0 && responseJSON) return responseJSON;
+    }
+    return nil;
+}
+
+static NSString *YTMUDownloadDirectFormatURL(NSDictionary *format) {
+    if (![format isKindOfClass:[NSDictionary class]]) return nil;
+    NSString *directURL = format[@"url"];
+    if ([directURL isKindOfClass:[NSString class]] && directURL.length > 0) return directURL;
+    NSString *cipher = format[@"signatureCipher"] ?: format[@"cipher"];
+    if (![cipher isKindOfClass:[NSString class]]) return nil;
+    for (NSString *part in [cipher componentsSeparatedByString:@"&"]) {
+        if ([part hasPrefix:@"url="]) {
+            NSString *decoded = [[part substringFromIndex:4] stringByRemovingPercentEncoding];
+            if (decoded.length > 0) return decoded;
+        }
+    }
+    return nil;
+}
+
+static NSString *YTMUDownloadAudioURLFromResponse(NSDictionary *responseJSON) {
+    NSDictionary *streaming = responseJSON[@"streamingData"];
+    if (![streaming isKindOfClass:[NSDictionary class]]) return nil;
+    NSString *bestAAC = nil;
+    NSString *bestAudio = nil;
+    NSInteger bestAACBitrate = -1;
+    NSInteger bestAudioBitrate = -1;
+    NSArray *formats = streaming[@"adaptiveFormats"];
+    if ([formats isKindOfClass:[NSArray class]]) {
+        for (NSDictionary *format in formats) {
+            NSString *mime = format[@"mimeType"];
+            if (![mime isKindOfClass:[NSString class]] || ![mime hasPrefix:@"audio/"]) continue;
+            NSString *url = YTMUDownloadDirectFormatURL(format);
+            if (url.length == 0) continue;
+            NSInteger bitrate = [format[@"bitrate"] respondsToSelector:@selector(integerValue)] ? [format[@"bitrate"] integerValue] : 0;
+            if (bitrate > bestAudioBitrate) {
+                bestAudioBitrate = bitrate;
+                bestAudio = url;
+            }
+            NSString *lowerMime = [mime lowercaseString];
+            if ([lowerMime containsString:@"mp4"] || [lowerMime containsString:@"aac"] || [lowerMime containsString:@"m4a"]) {
+                if (bitrate > bestAACBitrate) {
+                    bestAACBitrate = bitrate;
+                    bestAAC = url;
+                }
+            }
+        }
+    }
+    if (bestAAC.length > 0) return bestAAC;
+    if (bestAudio.length > 0) return bestAudio;
+    NSString *hls = streaming[@"hlsManifestURL"];
+    return [hls isKindOfClass:[NSString class]] && hls.length > 0 ? hls : nil;
+}
+
 @interface ELMTouchCommandPropertiesHandler : NSObject
 - (void)downloadAudio:(YTPlayerViewController *)playerResponse;
 - (void)downloadCoverImage:(YTPlayerViewController *)playerResponse;
@@ -224,49 +329,51 @@ static NSString *YTMUDownloadSanitizeFileComponent(NSString *string) {
 
 %new
 - (void)downloadAudio:(YTPlayerViewController *)playerVC {
-    id playerResponse = YTMUDownloadPlayerResponseFromObject(playerVC, 0);
-    if (!playerResponse) {
+    id activeResponse = YTMUDownloadPlayerResponseFromObject(playerVC, 0);
+    id activePlayerData = YTMUDownloadObjectForKey(activeResponse, @"playerData");
+    id activeVideoDetails = YTMUDownloadObjectForKey(activePlayerData, @"videoDetails");
+    NSString *videoID = YTMUDownloadStringForKey(playerVC, @"contentVideoID");
+    if (videoID.length == 0) videoID = YTMUDownloadStringForKey(activeVideoDetails, @"videoId");
+    NSDictionary *freshResponse = YTMUDownloadFreshPlayerResponse(videoID);
+    id freshDetails = freshResponse[@"videoDetails"];
+    id freshStreaming = freshResponse[@"streamingData"];
+    id videoDetails = freshDetails ?: activeVideoDetails;
+    id streamingData = freshStreaming ?: YTMUDownloadObjectForKey(activePlayerData, @"streamingData");
+    NSString *title = YTMUDownloadSanitizeFileComponent(YTMUDownloadStringForKey(videoDetails, @"title"));
+    NSString *author = YTMUDownloadSanitizeFileComponent(YTMUDownloadStringForKey(videoDetails, @"author"));
+    if (title.length == 0) title = @"Track";
+    if (author.length == 0) author = @"YouTube Music";
+    NSString *audioURL = YTMUDownloadAudioURLFromResponse(freshResponse);
+    if (audioURL.length == 0) audioURL = YTMUDownloadStringForKey(streamingData, @"hlsManifestURL");
+    if ([audioURL containsString:@".m3u8"]) {
+        NSString *manifestAudioURL = [self getURLFromManifest:[NSURL URLWithString:audioURL]];
+        if (manifestAudioURL.length > 0) audioURL = manifestAudioURL;
+    }
+    if (audioURL.length == 0) {
         YTAlertView *alertView = [%c(YTAlertView) infoDialog];
         alertView.title = LOC(@"OOPS");
         alertView.subtitle = LOC(@"LINK_NOT_FOUND");
         [alertView show];
         return;
     }
-
-    id playerData = YTMUDownloadObjectForKey(playerResponse, @"playerData");
-    id videoDetails = YTMUDownloadObjectForKey(playerData, @"videoDetails");
-    id streamingData = YTMUDownloadObjectForKey(playerData, @"streamingData");
-    NSString *title = YTMUDownloadSanitizeFileComponent(YTMUDownloadStringForKey(videoDetails, @"title"));
-    NSString *author = YTMUDownloadSanitizeFileComponent(YTMUDownloadStringForKey(videoDetails, @"author"));
-    NSString *urlStr = YTMUDownloadStringForKey(streamingData, @"hlsManifestURL");
-
     FFMpegDownloader *ffmpeg = [[FFMpegDownloader alloc] init];
-    ffmpeg.tempName = YTMUDownloadStringForKey(playerVC, @"contentVideoID");
+    ffmpeg.tempName = videoID.length > 0 ? videoID : [NSString stringWithFormat:@"%@", @([[NSDate date] timeIntervalSince1970])];
     ffmpeg.mediaName = [NSString stringWithFormat:@"%@ - %@", author, title];
     id durationValue = YTMUDownloadObjectForKey(playerVC, @"currentVideoTotalMediaTime");
     ffmpeg.duration = [durationValue respondsToSelector:@selector(doubleValue)] ? round([durationValue doubleValue]) : 0;
-
-    
-    NSString *extractedURL = [self getURLFromManifest:[NSURL URLWithString:urlStr]];
-    
-    if (extractedURL.length > 0) {
-        [ffmpeg downloadAudio:extractedURL];
-
-        id thumbnailDetails = YTMUDownloadObjectForKey(videoDetails, @"thumbnail");
-        NSMutableArray *thumbnailsArray = YTMUDownloadObjectForKey(thumbnailDetails, @"thumbnailsArray");
-        YTIThumbnailDetails_Thumbnail *thumbnail = [thumbnailsArray lastObject];
+    [ffmpeg downloadAudio:audioURL];
+    id thumbnailDetails = YTMUDownloadObjectForKey(videoDetails, @"thumbnail");
+    NSMutableArray *thumbnailsArray = YTMUDownloadObjectForKey(thumbnailDetails, @"thumbnailsArray");
+    YTIThumbnailDetails_Thumbnail *thumbnail = [thumbnailsArray lastObject];
+    if (thumbnail.URL.length > 0) {
         NSData *imageData = [NSData dataWithContentsOfURL:[NSURL URLWithString:thumbnail.URL]];
-
         if (imageData) {
             NSURL *documentsURL = [[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] lastObject];
-            NSURL *coverURL = [documentsURL URLByAppendingPathComponent:[NSString stringWithFormat:@"YTMusicUltimate/%@ - %@.png", author, title]];
+            NSURL *folderURL = [documentsURL URLByAppendingPathComponent:@"YTMusicUltimate"];
+            [[NSFileManager defaultManager] createDirectoryAtURL:folderURL withIntermediateDirectories:YES attributes:nil error:nil];
+            NSURL *coverURL = [folderURL URLByAppendingPathComponent:[NSString stringWithFormat:@"%@ - %@.png", author, title]];
             [imageData writeToURL:coverURL atomically:YES];
         }
-    } else {
-        YTAlertView *alertView = [%c(YTAlertView) infoDialog];
-        alertView.title = LOC(@"OOPS");
-        alertView.subtitle = LOC(@"LINK_NOT_FOUND");
-        [alertView show];
     }
 }
 
